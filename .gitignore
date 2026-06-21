@@ -1,0 +1,16 @@
+# Reading logs - contain personal health data, never commit
+*.jsonl
+zewa_readings*.json
+
+# Captures - may contain personal health data in decoded form
+*.pcap
+*.pcapng
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS cruft
+.DS_Store
