@@ -2,7 +2,7 @@
 
 An independently reverse-engineered BLE protocol implementation for the **Zewa UAM-905HH** blood pressure monitor (also sold under the "Hello Heart" brand), enabling local, offline retrieval of blood pressure and pulse readings without the official mobile app or cloud account.
 
-This project exists because the official companion app requires a cloud account, and that account access can be lost (as happened during development of this project) with no way to recover locally-stored readings from the device itself. This repository documents the device's actual Bluetooth Low Energy protocol and provides a working, minimal Python client.
+This project exists because the official companion app requires a cloud account, and that account access can be lost due to contracts with no way to recover locally-stored readings from the device itself. This repository documents the device's actual Bluetooth Low Energy protocol and provides a working, minimal Python client.
 
 ## License
 
