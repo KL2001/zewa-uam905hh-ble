@@ -2,7 +2,7 @@
 
 An independently reverse-engineered BLE protocol implementation for the **Zewa UAM-905HH** blood pressure monitor (also sold under the "Hello Heart" brand), enabling local, offline retrieval of blood pressure and pulse readings without the official mobile app or cloud account.
 
-This project exists because the official companion app requires a cloud account, and that account access can be lost due to contracts with no way to recover locally-stored readings from the device itself. This repository documents the device's actual Bluetooth Low Energy protocol and provides a working, minimal Python client.
+This project exists because the official companion app requires a cloud account, and that account access can be lost with no way to recover locally-stored readings from the device itself. This repository documents the device's actual Bluetooth Low Energy protocol and provides a working, minimal Python client.
 
 ## License
 
@@ -81,22 +81,34 @@ All vendor-specific UUIDs use the standard `0000xxxx-0000-1000-8000-00805f9b34fb
 
 ### Confirmed minimal procedure
 1. Connect (no bonding required) — ideally right after a fresh measurement, per Section 2.
-2. Subscribe to notifications on `00008a91` (required) and `00008a82` (recommended, for visibility into session state).
-3. Write the fixed command `02 af 95 f9 1e` to `00008a81`.
-4. Reading(s) arrive as notifications on `00008a91` (format: Section 6).
-5. The device disconnects on its own shortly after — this is normal end-of-data behavior, not a rejection. **A download session is a one-shot operation per connection**; reconnect for further data.
+2. Subscribe to notifications on `00008a91` (required) and `00008a82` (recommended).
+3. Wait ~1-2 seconds for the device to send a **challenge marker** on `00008a82` — a 20-byte indication beginning `a1 [b1] [b2] [b3] [b4] 00 00...`
+4. Compute the unlock command by **reversing bytes [1:5] of the challenge** and prepending `0x02`:
+   ```
+   challenge:  a1  b1  b2  b3  b4  00 00 ...
+   unlock:     02  b4  b3  b2  b1
+   ```
+   Example: challenge `a1 1e fd a9 2e 00...` → unlock `02 2e a9 fd 1e`
+5. Write the computed 5-byte unlock command to `00008a81`.
+6. Reading(s) arrive as notifications on `00008a91` (format: Section 6).
+7. The device disconnects on its own shortly after — normal end-of-data behavior. **A download session is a one-shot operation per connection.**
 
-### What's NOT needed (despite appearing in the original app capture)
-The original captured app session sent four sequential writes to `00008a81`. Each was isolated and individually tested:
+Note: a hardcoded fallback value (`02 af 95 f9 1e`) works in some sessions by coincidence but is not reliable across different sessions. Always derive the unlock from the challenge.
+
+### What's NOT needed for reading retrieval (but appears in the full app sequence)
+
+The original captured app session sent multiple writes to `00008a81`. Extensive isolated testing established the following:
 
 | Write | Payload | Result |
 |---|---|---|
-| #1 | `20bcb1879a` | **Reliably and immediately disconnects the device** (consistent ~1.1s drop, reproduced across many independent tests in multiple contexts). Almost certainly session-specific (e.g. tied to app-side state at original capture time) and not a generically replayable command. **Not needed for a minimal client.** |
-| #2 | `02af95f91e` | **Confirmed: this is the only command needed.** Triggers the reading dump on its own. |
-| #3 | `51 00 00 ... 00` (16 bytes) | Survives without disconnecting (the only write besides #2 that does). Triggers a second marker packet on `00008a82` with an incrementing trailing value. No further effect identified — see Section 7 for the extensive (and ultimately conclusive) investigation into whether this sets the device's clock. **Not needed for reading retrieval.** |
-| #4 | `22` | Same instant-disconnect behavior as write #1. **Not needed.** |
+| `0x21` (first) | 5 bytes, session-specific | Only appears in some sessions. Purpose undetermined. |
+| `0x20` | 5 bytes, first byte always `0xbc`, remaining 4 bytes session-specific | Appears in every app session. **Confirmed required for clock-setting** — the device clock is set correctly when the full app write sequence runs, but not when a minimal client omits this write. Payload encoding not decoded (see Section 7). |
+| Unlock `0x02...` | Derived from challenge (see above) | **The only write needed for reading retrieval.** |
+| `0x51 00...` (16 bytes) | All zeros body | Survives without disconnecting. Triggers a second marker on `00008a82`. Purpose otherwise undetermined. Not needed for reading retrieval. |
+| `0x22` | 1 byte | Disconnects the device **when sent by a minimal client**. However, in the full app sequence, the device remains connected after `0x22` and accepts further writes — the app's preceding write sequence (`0x20`, `0x21`) appears to put the device in a different mode. This difference has not been fully resolved. |
+| `0x20` (repeated) | Same as above | Sent by the app after `0x22` in the same connection, further suggesting the device did not disconnect from `0x22` in the app's context. |
 
-**A minimal, working client only ever needs to send write #2.**
+**A minimal client for reading retrieval only needs the unlock command (derived from the challenge).** The `0x20`/`0x21` writes are required to set the device's clock, but their payload encoding is not currently understood — see Section 7.
 
 ## 6. Reading Payload Format
 
@@ -132,37 +144,48 @@ def try_parse_reading(data: bytes):
 
 This format has been validated against well over a dozen independently-verified readings (matched to ground truth values noted at time of measurement) across multiple people, multiple sessions, and one full device reset, with zero decode errors using the above logic.
 
-## 7. Device Clock: Confirmed Unreliable — Use Host Time Instead
+## 7. Device Clock: Confirmed Unreliable Without App — Use Host Time Instead
 
-**Bottom line: the device has no usable clock of its own. Any client must timestamp readings using the host computer's clock at time of retrieval, never the device's own clock or the `relative_seconds` field as an absolute value.**
+**Bottom line: the device has no usable clock of its own without the original app. Any standalone client must timestamp readings using the host computer's clock at time of retrieval.**
 
-This was thoroughly investigated; the findings below are conclusive enough to stop further work on it.
+This was thoroughly investigated. The findings are conclusive enough to stop further analytical work without better capture tooling.
 
-- **No RTC battery backup.** A full battery-drain test reset the device's displayed date/time to the factory default `2017-01-01 12:00 AM`, confirming no persistent real-time clock survives power loss.
-- **`relative_seconds` (Section 6, bytes 7–8) is reliable only for relative spacing within a single session.** Repeatedly confirmed: two readings taken N seconds apart in the same session show a `relative_seconds` delta of exactly N. This holds whether N is small (under a minute) or larger (multiple minutes).
-- **Across separate sessions, both `relative_seconds` and the device's own on-screen clock are unreliable and can move backward.** Observed offsets from real time varied unpredictably between sessions (ranging from under an hour to many hours), and the device's displayed time was repeatedly seen to revert to earlier (stale) values after taking new measurements, rather than advancing.
-- **Root cause, confirmed:** the device's "clock" reflects a value last set by the official app during an actual sync, with no ability to update itself afterward. Once app access was lost, the value became permanently stale, and (per repeated direct observation) **simply starting a new measurement was sufficient to revert the displayed time backward** to an old, previously-set value — conclusively ruling out any live or self-correcting clock, and confirming the app is the sole source of correct time.
-- **Write #3 (`51 00 00...`) was investigated as a candidate clock-set command** without conclusive success — it produces *some* device-side effect (an incrementing marker packet) but no observed change to the displayed clock in any isolated test. It was not possible to test it immediately following a real data download (the connection does not survive long enough afterward), so a clock-set effect specifically in that context could not be fully ruled out. Given the cost of further investigation versus the value of the workaround below, this was not pursued further.
+### What is confirmed
+
+- **No RTC battery backup.** A full battery-drain test (batteries removed, power button held to discharge capacitors) reset the device's displayed date/time to the factory default `2017-01-01 12:00 AM`, confirming no persistent real-time clock survives power loss.
+- **`relative_seconds` (Section 6, bytes 7–8) is reliable for relative spacing within one session only.** Two readings taken N seconds apart in the same session consistently show a `relative_seconds` delta of exactly N. This does not hold across sessions or power cycles.
+- **Bytes [9:11] of the reading payload reflect device internal state,** not a fixed protocol constant. Observed values: `f9 1e` (prior valid sessions), `fd 1e` (different state), `2b 0d` (post battery-reset). The challenge marker prefix on `00008a82` tracks the same state (`a1 1e f9`, `a1 1e fd`, `a1 0d 2b`).
+- **The official app does set the clock correctly** — confirmed via repeated testing. After a battery reset, a single app sync restores the correct date and time.
+- **A minimal client (sending only the unlock command) does NOT set the clock** — confirmed by running the listener script through many sessions with no effect on the device's displayed time.
+- **Write `0x20` (first byte always `0xbc`, remaining 4 bytes session-specific) is required for clock-setting.** The app sends this write in every session. Its payload encoding was extensively investigated but not decoded — it does not match any obvious timestamp encoding (unix timestamp, seconds since 2017-01-01, or any epoch/timezone combination tried). It likely involves server-side state from the Hello Heart/Transtek cloud backend, making it opaque from BLE captures alone.
+- **Write `0x51 00...` (all zeros body) is NOT the clock-set command.** Confirmed: the body is all zeros in every captured session, it cannot be encoding a time value.
+- **Write `0x22` behaves differently in the app's context than when sent by a minimal client.** When a minimal client sends `0x22`, the device disconnects immediately. When the app sends `0x22` (after the full `0x20`/`0x21`/unlock/`0x51` sequence), the device stays connected — evidenced by a second `0x20` write appearing 59ms later in the same connection (too fast for a full reconnect). This suggests the earlier writes change the device's operating mode before `0x22` is interpreted.
+
+### Why the payload encoding is unknown
+
+Multiple BLE captures were attempted to observe the full app write sequence including `0x20`. The single-dongle nRF52840 sniffer reliably missed the app's CONNECT_IND in most attempts, following either a different device or nothing. The captures that did contain app sessions showed the `0x20` payload varying per session in a way that resists all tested decoding approaches. A two-dongle capture with better channel coverage would be required to reliably capture enough (payload, real-time) pairs to determine the encoding.
 
 ### Recommended approach for any client implementation
-For a batch of readings retrieved in one download:
-1. Treat the **last reading received** (arrival order) as "now" and anchor its timestamp to the host computer's clock time at the moment it's received.
-2. For every other reading in the same batch, compute its real timestamp as `anchor_time - (anchor_relative_seconds - this_relative_seconds)`.
-3. **Check that `relative_seconds` is non-decreasing across the batch in arrival order.** If a later-arriving reading has an equal or lower `relative_seconds` than an earlier one, flag it — the computed timestamp for affected readings should be treated as unreliable.
-4. Never use the device's own displayed clock or `relative_seconds` as an absolute timestamp across different download sessions.
+
+1. Use the **host computer's clock** at the moment of reading retrieval as the authoritative timestamp.
+2. For batches of readings from one download: anchor the **last received reading** to host time, back-calculate earlier readings using `relative_seconds` deltas.
+3. Flag any batch where `relative_seconds` is not monotonically increasing (see Section 5).
+4. Do not use the device's own displayed clock or `relative_seconds` as an absolute timestamp across different sessions.
 
 ---
 
-## 8. Open Questions (Minor, Non-Blocking)
+## 8. Open Questions (Non-Blocking for Reading Retrieval)
 
-These remain unresolved but do not affect normal client operation:
+These remain unresolved but do not affect normal reading retrieval:
 
-1. **The ~44-byte high-entropy advertisement payload** (Section 2) — purpose unknown, not required for reading retrieval.
-2. **`00008a90`** consistently reads `00 00` — never observed in a different state. Purpose unknown.
+1. **The ~44-byte high-entropy advertisement payload** (Section 2) — purpose unknown.
+2. **`00008a90`** consistently reads `00 00` — purpose unknown.
 3. **`00008a92`** never observed to send any data — likely vestigial.
-4. **Write #3's exact purpose** — produces a side effect (incrementing marker) but no confirmed practical function. See Section 7 for the extensive clock-related investigation.
-5. **Bytes 5–6 (inferred MAP)** and **bytes 9–10** of the reading payload (Section 6) are not fully understood, though they don't block correct decoding of the fields that matter.
-6. **The `a1 1e f9` marker's exact meaning** (Section 4, characteristic `00008a82`) — clearly session-related (changes per connection, increments during downloads) but not fully decoded.
+4. **The `0x20` write payload encoding** — required for clock-setting but not decoded. First byte is always `0xbc`; remaining 4 bytes vary per session in a way that resists all tested timestamp-encoding approaches. Likely involves server-side state from the Hello Heart/Transtek cloud backend. A two-dongle BLE capture with better channel coverage would be required to collect enough confirmed (payload, real-time) pairs for further analysis.
+5. **The `0x21` write** — only appears in some app sessions, before the `0x20` write. Purpose undetermined; may be related to user account state or session initialization.
+6. **Why `0x22` does not disconnect the device in the app's full write sequence** — when a minimal client sends it, the device disconnects immediately. In the full app sequence (after `0x20`/`0x21`/unlock/`0x51`), it does not. The preceding writes appear to change the device's mode, but the specific mechanism is not understood.
+7. **Bytes 5–6 (inferred MAP)** and **bytes 9–10** of the reading payload (Section 6) — not fully decoded, though they don't block correct decoding of the fields that matter.
+8. **The `a1 1e f9 / a1 1e fd / a1 0d 2b` challenge marker prefix** (Section 4, `00008a82`) — these appear to track device internal state (post-reset vs prior valid session), but the exact state machine is not mapped.
 
 ---
 
