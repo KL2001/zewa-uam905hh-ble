@@ -44,7 +44,35 @@ DEVICE_ADDRESS = "CD:60:35:12:48:A2"
 CHAR_READING = "00008a91-0000-1000-8000-00805f9b34fb"
 CHAR_MARKER = "00008a82-0000-1000-8000-00805f9b34fb"
 CHAR_WRITE = "00008a81-0000-1000-8000-00805f9b34fb"
-UNLOCK_COMMAND = bytes.fromhex("02af95f91e")
+
+# The unlock command is NOT a fixed value -- it is derived from the challenge
+# marker sent by the device on 00008a82 immediately after connecting.
+#
+# Protocol (confirmed via multi-session BLE capture analysis):
+#   Device sends challenge on 00008a82: a1 [b1] [b2] [b3] [b4] 00...
+#   Client must respond with:          02 [b4] [b3] [b2] [b1]
+#   i.e. bytes [1:5] of the challenge are reversed and prefixed with 0x02.
+#
+# Note: there is one unresolved variant where the last byte of the unlock
+# is +1 vs the exact reversal (observed in one session, possibly a sequence
+# counter). The core byte-reversal formula holds in all other sessions.
+#
+# Historical note: this codebase previously used a hardcoded 02af95f91e
+# which worked by coincidence (it matched a prior session's challenge
+# response). This has been replaced with the proper per-session derivation.
+UNLOCK_COMMAND_FALLBACK = bytes.fromhex("02af95f91e")  # kept as fallback only
+
+
+def compute_unlock_command(challenge_marker: bytes) -> bytes:
+    """
+    Derive the unlock command from the challenge marker received on 00008a82.
+    challenge_marker should be the full 20-byte payload: a1 b1 b2 b3 b4 00...
+    Returns the 5-byte unlock command to write to 00008a81.
+    """
+    if len(challenge_marker) < 5 or challenge_marker[0] != 0xa1:
+        return UNLOCK_COMMAND_FALLBACK
+    b1, b2, b3, b4 = challenge_marker[1], challenge_marker[2], challenge_marker[3], challenge_marker[4]
+    return bytes([0x02, b4, b3, b2, b1])
 
 READING_MARKER_BYTE = 0x1E
 READING_LENGTH = 17
@@ -118,15 +146,22 @@ def print_reading(timestamp: datetime, systolic: int, diastolic: int, pulse: int
 
 async def download_batch():
     """
-    Connect, subscribe, send the unlock command, collect whatever readings
-    arrive, return them with receipt timestamps in arrival order.
+    Connect, subscribe, capture the challenge marker, compute and send the
+    correct unlock command, collect whatever readings arrive, return them
+    with receipt timestamps in arrival order.
     """
     batch = []
+    challenge_marker = None
 
-    def handler(sender, data: bytes):
+    def reading_handler(sender, data: bytes):
         parsed = try_parse_reading(data)
         if parsed:
             batch.append({**parsed, "receipt_time": datetime.now()})
+
+    def marker_handler(sender, data: bytes):
+        nonlocal challenge_marker
+        if len(data) >= 5 and data[0] == 0xa1:
+            challenge_marker = data
 
     device = await BleakScanner.find_device_by_address(DEVICE_ADDRESS, timeout=10.0)
     if device is None:
@@ -135,20 +170,28 @@ async def download_batch():
     try:
         async with BleakClient(device) as client:
             try:
-                await client.start_notify(CHAR_READING, handler)
+                await client.start_notify(CHAR_READING, reading_handler)
             except Exception:
                 return []
             try:
-                await client.start_notify(CHAR_MARKER, lambda s, d: None)
+                await client.start_notify(CHAR_MARKER, marker_handler)
             except Exception:
                 pass
 
-            await asyncio.sleep(1.0)
+            # Wait briefly for the challenge marker to arrive
+            await asyncio.sleep(1.5)
             if not client.is_connected:
                 return batch
 
+            # Compute the unlock command from the received challenge, or fall back
+            unlock_cmd = compute_unlock_command(challenge_marker) if challenge_marker else UNLOCK_COMMAND_FALLBACK
+            if challenge_marker:
+                print(f"  [challenge: {challenge_marker[:5].hex()} -> unlock: {unlock_cmd.hex()}]")
+            else:
+                print(f"  [no challenge received, using fallback: {unlock_cmd.hex()}]")
+
             try:
-                await client.write_gatt_char(CHAR_WRITE, UNLOCK_COMMAND, response=True)
+                await client.write_gatt_char(CHAR_WRITE, unlock_cmd, response=True)
             except Exception:
                 return batch
 
