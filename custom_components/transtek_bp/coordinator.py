@@ -96,7 +96,9 @@ from homeassistant.components.bluetooth.active_update_coordinator import (
     ActiveBluetoothDataUpdateCoordinator,
 )
 from homeassistant.core import CoreState, HomeAssistant
+from homeassistant.helpers.storage import Store
 
+from .const import DOMAIN
 from .models import CuffData, DeviceProfile, Reading
 
 # ──────────────────────────────────────────────────────────────
@@ -147,9 +149,33 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
             connectable=True,
         )
         self.profile = profile
+        # Durable, timestamped history of every distinct reading ever seen.
+        self.history: list[Reading] = []
+        self._known: set[tuple] = set()
+        self._store: Store[list[dict]] = Store(
+            hass, 1, f"{DOMAIN}_{address.replace(':', '').lower()}"
+        )
         # Empty until the first successful download; entities treat
         # last_reading=None as "no data yet".
         self.data = CuffData()
+
+    # ── Persistent history ─────────────────────────────────────
+
+    async def async_load_history(self) -> None:
+        """
+        Load saved readings and restore the latest one as current state.
+
+        Business intent: the user wants a datetime-stamped history that
+        survives restarts, and the last known reading to show immediately
+        after a restart instead of waiting for the next measurement.
+        """
+        raw = await self._store.async_load() or []
+        self.history = sorted(
+            (Reading.from_dict(r) for r in raw), key=lambda r: r.timestamp
+        )
+        self._known = {r.identity() for r in self.history}
+        if self.history:
+            self.data = CuffData(last_reading=self.history[-1])
 
     # ── Advertisement trigger ──────────────────────────────────
 
@@ -279,7 +305,9 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
         anchor = batch[-1]
         anchor_time = datetime.now().astimezone()
         for reading in batch:
-            delta = anchor.relative_seconds - reading.relative_seconds
+            # Negative delta means the device counter restarted between
+            # readings; we cannot back-date those, so leave them at anchor time.
+            delta = max(0, anchor.relative_seconds - reading.relative_seconds)
             reading.timestamp = anchor_time - timedelta(seconds=delta)
 
         for i in range(1, len(batch)):
@@ -291,16 +319,36 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
                 )
                 break
 
-        latest = batch[-1]
-        previous = self.data.last_reading
-        if previous is not None and previous.identity() == latest.identity():
-            # Same reading re-delivered: keep the original timestamp
-            # instead of re-anchoring it to "now".
-            self.logger.debug("reading unchanged since last session")
+        # Log everything the cuff sent so a batch can always be audited.
+        for i, reading in enumerate(batch):
+            self.logger.info(
+                "Cuff: batch[%d/%d] %s rel=%d -> %s",
+                i + 1, len(batch), reading.values, reading.relative_seconds,
+                reading.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+
+        # The cuff may re-send readings it already delivered; keep only
+        # ones never seen before so history has no duplicates.
+        new = [r for r in batch if r.identity() not in self._known]
+        if not new:
+            self.logger.debug("Cuff: no new readings in this session")
             return self.data
 
+        for reading in new:
+            self._known.add(reading.identity())
+            self.history.append(reading)
+            # One bus event per new reading: automations or other
+            # integrations can log it with its own timestamp.
+            self.hass.bus.async_fire(f"{DOMAIN}_reading", reading.as_dict())
+        self.history.sort(key=lambda r: r.timestamp)
+        self._store.async_delay_save(
+            lambda: [r.as_dict() for r in self.history], 1.0
+        )
+
+        latest = new[-1]
         self.logger.info(
-            "%d reading(s) — latest %s at %s",
-            len(batch), latest.values, latest.timestamp.strftime("%Y-%m-%d %H:%M"),
+            "Cuff: %d new of %d reading(s) — latest %s at %s",
+            len(new), len(batch), latest.values,
+            latest.timestamp.strftime("%Y-%m-%d %H:%M"),
         )
         return CuffData(last_reading=latest)

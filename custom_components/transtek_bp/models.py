@@ -42,6 +42,23 @@ class Reading:
         """Fingerprint used to detect a re-delivered identical reading."""
         return (tuple(sorted(self.values.items())), self.relative_seconds)
 
+    def as_dict(self) -> dict:
+        """JSON-safe form used for persistent storage and bus events."""
+        return {
+            "values": self.values,
+            "relative_seconds": self.relative_seconds,
+            "timestamp": self.timestamp.isoformat(),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "Reading":
+        """Rebuild a Reading saved with as_dict()."""
+        return cls(
+            values=dict(raw["values"]),
+            relative_seconds=int(raw["relative_seconds"]),
+            timestamp=datetime.fromisoformat(raw["timestamp"]),
+        )
+
 
 @dataclass
 class CuffData:

@@ -67,6 +67,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: CuffConfigEntry) -> bool
     profile = PROFILES[entry.data[CONF_PROFILE]]
     coordinator = CuffCoordinator(hass, _LOGGER, address, profile)
 
+    await coordinator.async_load_history()
+
     # Store on the entry so sensor.py can retrieve it via entry.runtime_data
     entry.runtime_data = coordinator
 

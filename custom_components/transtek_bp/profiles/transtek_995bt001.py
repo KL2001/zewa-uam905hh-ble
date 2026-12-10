@@ -23,7 +23,6 @@ import logging
 import struct
 
 from homeassistant.components.sensor import (
-    SensorDeviceClass,
     SensorEntityDescription,
     SensorStateClass,
 )
@@ -89,11 +88,13 @@ PROFILE = DeviceProfile(
     is_challenge=is_challenge,
     compute_unlock=compute_unlock,
     sensors=(
+        # NOTE: deliberately no SensorDeviceClass.PRESSURE. That class makes
+        # HA convert to the user's pressure unit (inHg for US users), which
+        # is wrong for blood pressure; mmHg is the clinical unit.
         SensorEntityDescription(
             key="systolic",
             name="Systolic Pressure",
             native_unit_of_measurement=UnitOfPressure.MMHG,
-            device_class=SensorDeviceClass.PRESSURE,
             state_class=SensorStateClass.MEASUREMENT,
             icon="mdi:heart-pulse",
         ),
@@ -101,7 +102,6 @@ PROFILE = DeviceProfile(
             key="diastolic",
             name="Diastolic Pressure",
             native_unit_of_measurement=UnitOfPressure.MMHG,
-            device_class=SensorDeviceClass.PRESSURE,
             state_class=SensorStateClass.MEASUREMENT,
             icon="mdi:heart-pulse",
         ),
