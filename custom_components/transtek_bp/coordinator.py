@@ -149,6 +149,8 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
             connectable=True,
         )
         self.profile = profile
+        # Set by the Auto-download switch; when False no connection is made.
+        self.download_enabled = True
         # Durable, timestamped history of every distinct reading ever seen.
         self.history: list[Reading] = []
         self._known: set[tuple] = set()
@@ -198,7 +200,7 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
         one so a download that just succeeded is not repeated while
         the cuff is still shutting down.
         """
-        if self.hass.state is not CoreState.running:
+        if not self.download_enabled or self.hass.state is not CoreState.running:
             return False
         return seconds_since_last_poll is None or seconds_since_last_poll >= 15.0
 

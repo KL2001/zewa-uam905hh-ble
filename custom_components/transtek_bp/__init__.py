@@ -45,7 +45,7 @@ _LOGGER = logging.getLogger(__name__)
 # Platforms that this integration provides entities for.
 # Currently just sensors; could expand to binary_sensor for the
 # measurement_status flag in a future version.
-PLATFORMS: list[Platform] = [Platform.SENSOR]
+PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.SWITCH]
 
 type CuffConfigEntry = ConfigEntry[CuffCoordinator]
 
