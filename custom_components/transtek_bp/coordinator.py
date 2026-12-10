@@ -34,7 +34,7 @@ HA Coordinator choice: ActiveBluetoothDataUpdateCoordinator
     is only available via an active GATT connection — BLE advertisements
     carry no measurement payload. The coordinator's passive advertisement
     listener (_async_handle_bluetooth_event) is the trigger; the
-    active poll (_async_poll) does the actual work.
+    active poll (_async_download) does the actual work.
 
 Advertisement-as-trigger design (verified against HA 2026.12.1 source):
     The base class ActiveBluetoothDataUpdateCoordinator already does
@@ -75,7 +75,7 @@ ESPHome Bluetooth Proxy compatibility:
     or an ESPHome proxy, so no proxy-specific code is needed.
 
 Poll contract:
-    The base class stores whatever _async_poll() RETURNS in self.data and
+    The base class stores whatever _async_download() RETURNS in self.data and
     then notifies listeners itself, so the poll must return a CuffData
     (the unchanged previous one if nothing new arrived) and must not call
     async_update_listeners() on its own.
@@ -115,7 +115,7 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
     Technical note: the base class provides the advertisement watcher,
     availability tracking, the debounced poll dispatch and ESPHome-proxy
     routing. We supply only _needs_poll() (when to connect) and
-    _async_poll() (what to do once connected).
+    _async_download() (what to do once connected).
     """
 
     def __init__(
@@ -143,7 +143,7 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
             address=address,
             mode=BluetoothScanningMode.ACTIVE,
             needs_poll_method=self._needs_poll,
-            poll_method=self._async_poll,
+            poll_method=self._async_download,
             connectable=True,
         )
         self.profile = profile
@@ -178,7 +178,10 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
 
     # ── Active connection and data retrieval ───────────────────
 
-    async def _async_poll(self, service_info: BluetoothServiceInfoBleak) -> CuffData:
+    # NOTE: do not rename this to _async_poll. The base class has its own
+    # _async_poll(self) which the poll debouncer calls; shadowing it breaks
+    # polling (TypeError: missing 'service_info').
+    async def _async_download(self, service_info: BluetoothServiceInfoBleak) -> CuffData:
         """
         Perform one complete measurement download session.
 
