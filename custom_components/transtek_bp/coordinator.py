@@ -91,6 +91,7 @@ from bleak_retry_connector import BleakClientWithServiceCache, establish_connect
 from homeassistant.components.bluetooth import (
     BluetoothScanningMode,
     BluetoothServiceInfoBleak,
+    async_ble_device_from_address,
 )
 from homeassistant.components.bluetooth.active_update_coordinator import (
     ActiveBluetoothDataUpdateCoordinator,
@@ -254,12 +255,29 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
                     "reading %s rel=%d", reading.values, reading.relative_seconds
                 )
 
-        client = await establish_connection(
-            BleakClientWithServiceCache,
-            service_info.device,
-            service_info.address,
-            max_attempts=3,
+        self.logger.info(
+            "Cuff: connecting via %s (rssi %s)", service_info.source, service_info.rssi
         )
+        try:
+            client = await establish_connection(
+                BleakClientWithServiceCache,
+                service_info.device,
+                service_info.address,
+                max_attempts=4,
+                # Re-pick the best scanner/proxy on every retry instead of
+                # insisting on the one that just failed.
+                ble_device_callback=lambda: async_ble_device_from_address(
+                    self.hass, self.address, connectable=True
+                )
+                or service_info.device,
+            )
+        except Exception as err:
+            # The base class logs only the FIRST failure after a success, so
+            # record every failed session here as well.
+            self.logger.warning(
+                "Cuff: connection via %s failed: %s", service_info.source, err
+            )
+            raise
         p = self.profile
         try:
             await client.start_notify(p.char_reading, _reading_handler)
