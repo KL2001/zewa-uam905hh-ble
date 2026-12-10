@@ -1,0 +1,303 @@
+"""
+Coordinator for Transtek-based Bluetooth blood pressure monitors.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Business / Process Intent
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+This file is the heart of the integration. Its job is to:
+
+1.  Watch for the device to start advertising over BLE. The cuff
+    only advertises meaningfully after the user completes a
+    measurement — it stays connectable for ~60 seconds, then shuts
+    off. An advertisement is not background noise; it is the device
+    signaling "I have data and I am ready to be read."
+
+2.  The moment an advertisement is seen from an enrolled device,
+    initiate a BLE connection and run the data-retrieval protocol:
+      a. Subscribe to the reading and marker GATT characteristics.
+      b. Wait for the device to send a session challenge.
+      c. Compute the unlock command (byte-reversal of the challenge).
+      d. Write the unlock command to trigger the data dump.
+      e. Collect one or more reading notifications.
+      f. Anchor all timestamps to the host computer clock.
+      g. Store the result and push updates to HA sensor entities.
+
+3.  If a connection attempt fails (device already shut off, proxy
+    lost sight of it, etc.), silently back off — the next
+    advertisement will trigger a fresh attempt.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Technical Notes / Implementation Explanation
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+HA Coordinator choice: ActiveBluetoothDataUpdateCoordinator
+    The "Active" variant is correct here because the device's data
+    is only available via an active GATT connection — BLE advertisements
+    carry no measurement payload. The coordinator's passive advertisement
+    listener (_async_handle_bluetooth_event) is the trigger; the
+    active poll (_async_poll) does the actual work.
+
+Advertisement-as-trigger design (verified against HA 2026.12.1 source):
+    The base class ActiveBluetoothDataUpdateCoordinator already does
+    the wiring. Its _async_handle_bluetooth_event() runs on EVERY
+    advertisement from our address, marks the device available, stores
+    the latest service info, calls our needs_poll method, and — if that
+    returns True — schedules our poll through a built-in Debouncer
+    (10 s cooldown, runs in the background). We therefore must NOT
+    override _async_handle_bluetooth_event: doing so without calling
+    super() silently disables both availability tracking and polling.
+    The device's own behaviour (it only advertises for ~60 s after a
+    measurement) is the natural rate limiter; the debouncer retries a
+    failed download while the device is still advertising.
+
+Device specifics (UUIDs, reading layout, challenge/unlock):
+    live in a DeviceProfile (see models.py and profiles/). This file is
+    device-neutral. For the Transtek 995BT001 the challenge scheme is:
+    The device sends a 5-byte challenge on characteristic 00008a82
+    immediately after connection:  a1  b1  b2  b3  b4  00...
+    The correct unlock command is: 02  b4  b3  b2  b1
+    (bytes [1:5] reversed, prefixed with 0x02). Confirmed across
+    multiple BLE capture sessions. Falls back to a known-working
+    value if no challenge is received.
+
+Timestamp methodology (see protocol doc Section 7):
+    The device has no reliable real-time clock. Instead:
+    - The last reading received is anchored to the host clock at
+      the moment of receipt.
+    - Earlier readings in the same batch are back-calculated using
+      the relative_seconds field (a device-internal counter that
+      is reliable for within-session ordering only).
+    - Non-monotonic relative_seconds are flagged in the log.
+
+ESPHome Bluetooth Proxy compatibility:
+    The connection is made with bleak_retry_connector.establish_connection()
+    on the BLEDevice that HA's Bluetooth layer hands us in the service
+    info. That object is transparently routed through a local adapter
+    or an ESPHome proxy, so no proxy-specific code is needed.
+
+Poll contract:
+    The base class stores whatever _async_poll() RETURNS in self.data and
+    then notifies listeners itself, so the poll must return a CuffData
+    (the unchanged previous one if nothing new arrived) and must not call
+    async_update_listeners() on its own.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta
+
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+
+from homeassistant.components.bluetooth import (
+    BluetoothScanningMode,
+    BluetoothServiceInfoBleak,
+)
+from homeassistant.components.bluetooth.active_update_coordinator import (
+    ActiveBluetoothDataUpdateCoordinator,
+)
+from homeassistant.core import CoreState, HomeAssistant
+
+from .models import CuffData, DeviceProfile, Reading
+
+# ──────────────────────────────────────────────────────────────
+# Coordinator
+# ──────────────────────────────────────────────────────────────
+
+class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
+    """
+    Manages all BLE communication with the cuff described by its DeviceProfile.
+
+    Business intent: single point of contact between HA's Bluetooth
+    stack and the physical cuff. Watches for advertisements, connects
+    when data is available, retrieves readings, and publishes results
+    to sensor entities.
+
+    Technical note: the base class provides the advertisement watcher,
+    availability tracking, the debounced poll dispatch and ESPHome-proxy
+    routing. We supply only _needs_poll() (when to connect) and
+    _async_poll() (what to do once connected).
+    """
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        logger: logging.Logger,
+        address: str,
+        profile: DeviceProfile,
+    ) -> None:
+        """
+        Initialise the coordinator.
+
+        Business intent: needs only the MAC address — the cuff is
+        almost never advertising, so we must not require it to be
+        visible at setup time.
+
+        Technical note: connectable=True requires a scanner that can
+        open GATT connections (local adapter or ESPHome proxy).
+        mode=ACTIVE asks the scanner to send scan requests so we get
+        full advertisement data.
+        """
+        super().__init__(
+            hass,
+            logger,
+            address=address,
+            mode=BluetoothScanningMode.ACTIVE,
+            needs_poll_method=self._needs_poll,
+            poll_method=self._async_poll,
+            connectable=True,
+        )
+        self.profile = profile
+        # Empty until the first successful download; entities treat
+        # last_reading=None as "no data yet".
+        self.data = CuffData()
+
+    # ── Advertisement trigger ──────────────────────────────────
+
+    def _needs_poll(
+        self,
+        service_info: BluetoothServiceInfoBleak,
+        seconds_since_last_poll: float | None,
+    ) -> bool:
+        """
+        Decide whether this advertisement should start a download.
+
+        Business intent: the device only advertises during the ~60s
+        post-measurement window, so an advertisement means "data is
+        ready". We connect on (almost) every one.
+
+        Technical note: the base class already refuses while HA is
+        stopping and debounces repeat polls (10 s cooldown), so the
+        only extra rules are: wait for HA to finish starting (entities
+        must exist), and skip a second attempt within 15 s of the last
+        one so a download that just succeeded is not repeated while
+        the cuff is still shutting down.
+        """
+        if self.hass.state is not CoreState.running:
+            return False
+        return seconds_since_last_poll is None or seconds_since_last_poll >= 15.0
+
+    # ── Active connection and data retrieval ───────────────────
+
+    async def _async_poll(self, service_info: BluetoothServiceInfoBleak) -> CuffData:
+        """
+        Perform one complete measurement download session.
+
+        Business intent: connect to the cuff, complete the
+        challenge/unlock handshake, collect readings, compute
+        timestamps, and hand the result to the sensor entities.
+
+        Technical note — session flow:
+          1. Connect with establish_connection() on service_info.device.
+          2. Subscribe to the profile's reading and marker characteristics.
+          3. Wait up to 5 s for the a1 challenge on 00008a82
+             (the first packet, a0[MAC]..., is only a connect notice).
+          4. Write the computed unlock to the profile's write characteristic.
+          5. Collect readings until the device disconnects itself —
+             that is the normal end of a session, not an error.
+          6. Anchor timestamps: last reading = now; earlier readings
+             = now - (last_rel_sec - this_rel_sec) seconds.
+          7. Return the new CuffData. The base class stores it in
+             self.data and notifies the entities.
+        Errors: BleakError and unexpected exceptions raised here are
+        caught and logged once by the base class, which also retries on
+        the next advertisement, so we let connection failures propagate.
+        """
+        challenge: bytes | None = None
+        challenge_event = asyncio.Event()
+        batch: list[Reading] = []
+
+        def _marker_handler(_sender: object, data: bytes) -> None:
+            """Capture the a1-prefixed session challenge; ignore a0 connect notices."""
+            nonlocal challenge
+            if self.profile.is_challenge(bytes(data)):
+                challenge = bytes(data)
+                challenge_event.set()
+                self.logger.debug("challenge received: %s", challenge[:5].hex())
+
+        def _reading_handler(_sender: object, data: bytes) -> None:
+            """Collect each 17-byte reading notification into the batch."""
+            reading = self.profile.parse_reading(bytes(data))
+            if reading:
+                batch.append(reading)
+                self.logger.debug(
+                    "reading %s rel=%d", reading.values, reading.relative_seconds
+                )
+
+        client = await establish_connection(
+            BleakClientWithServiceCache,
+            service_info.device,
+            service_info.address,
+            max_attempts=3,
+        )
+        p = self.profile
+        try:
+            await client.start_notify(p.char_reading, _reading_handler)
+            if p.char_marker:
+                try:
+                    await client.start_notify(p.char_marker, _marker_handler)
+                except Exception as err:  # noqa: BLE001 - fallback unlock possible
+                    self.logger.debug(
+                        "marker subscribe failed (%s) — using fallback", err
+                    )
+                else:
+                    try:
+                        await asyncio.wait_for(
+                            challenge_event.wait(), timeout=p.challenge_timeout
+                        )
+                    except TimeoutError:
+                        self.logger.debug("no challenge received in time")
+
+            if not client.is_connected:
+                self.logger.debug("disconnected before unlock could be sent")
+                return self.data
+
+            unlock = p.compute_unlock(challenge)
+            if unlock is not None and p.char_write:
+                self.logger.debug("sending unlock %s", unlock.hex())
+                await client.write_gatt_char(p.char_write, unlock, response=True)
+
+            # Device disconnects when done; allow time for the dump.
+            for _ in range(p.session_timeout):
+                await asyncio.sleep(1)
+                if not client.is_connected:
+                    self.logger.debug("device disconnected — end of session")
+                    break
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:  # noqa: BLE001 - device usually already gone
+                pass
+
+        if not batch:
+            self.logger.debug("session complete — no readings received")
+            return self.data
+
+        # Anchor timestamps to the host clock (device clock is unreliable).
+        anchor = batch[-1]
+        anchor_time = datetime.now().astimezone()
+        for reading in batch:
+            delta = anchor.relative_seconds - reading.relative_seconds
+            reading.timestamp = anchor_time - timedelta(seconds=delta)
+
+        for i in range(1, len(batch)):
+            if batch[i].relative_seconds < batch[i - 1].relative_seconds:
+                self.logger.warning(
+                    "non-monotonic relative_seconds at reading %d "
+                    "(rel=%d < prev rel=%d) — batch timestamps may be inaccurate",
+                    i, batch[i].relative_seconds, batch[i - 1].relative_seconds,
+                )
+                break
+
+        latest = batch[-1]
+        previous = self.data.last_reading
+        if previous is not None and previous.identity() == latest.identity():
+            # Same reading re-delivered: keep the original timestamp
+            # instead of re-anchoring it to "now".
+            self.logger.debug("reading unchanged since last session")
+            return self.data
+
+        self.logger.info(
+            "%d reading(s) — latest %s at %s",
+            len(batch), latest.values, latest.timestamp.strftime("%Y-%m-%d %H:%M"),
+        )
+        return CuffData(last_reading=latest)

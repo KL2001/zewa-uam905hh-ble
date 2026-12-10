@@ -1,0 +1,23 @@
+{
+  "domain": "transtek_bp",
+  "name": "Transtek Bluetooth Blood Pressure Monitor",
+  "bluetooth": [
+    {
+      "service_uuid": "00007809-0000-1000-8000-00805f9b34fb"
+    }
+  ],
+  "codeowners": [
+    "@KL2001"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "bluetooth"
+  ],
+  "documentation": "https://github.com/KL2001/zewa-uam905hh-ble",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/KL2001/zewa-uam905hh-ble/issues",
+  "loggers": [
+    "custom_components.transtek_bp"
+  ],
+  "version": "1.0.0"
+}

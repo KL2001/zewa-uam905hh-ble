@@ -1,0 +1,16 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "bluetooth_confirm": {
+        "title": "Blood pressure monitor detected",
+        "description": "Set up your blood pressure monitor ({address}).\n\nNo pairing or PIN is required. Take a measurement on the cuff to make the device available for connection."
+      }
+    },
+    "abort": {
+      "not_supported": "This Bluetooth device is not a supported blood pressure monitor.",
+      "already_configured": "Device is already configured.",
+      "no_devices_found": "No supported blood pressure monitor detected. Ensure the Bluetooth integration is active and take a measurement on the cuff to make it discoverable."
+    }
+  }
+}
