@@ -84,6 +84,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta
 
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
@@ -92,7 +93,7 @@ from homeassistant.components.bluetooth import (
     BluetoothScanningMode,
     BluetoothServiceInfoBleak,
     async_ble_device_from_address,
-    async_last_service_info,
+    async_scanner_devices_by_address,
 )
 from homeassistant.components.bluetooth.active_update_coordinator import (
     ActiveBluetoothDataUpdateCoordinator,
@@ -107,6 +108,10 @@ from .models import CuffData, DeviceProfile, Reading
 # ──────────────────────────────────────────────────────────────
 # Coordinator
 # ──────────────────────────────────────────────────────────────
+
+# The cuff stays connectable ~60 s; leave margin to read the batch.
+CONNECT_BUDGET = 45.0
+ATTEMPT_TIMEOUT = 20.0
 
 class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
     """
@@ -160,6 +165,11 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
         self._store: Store[list[dict]] = Store(
             hass, 1, f"{DOMAIN}_{address.replace(':', '').lower()}"
         )
+        # Scanner (room) the cuff was last downloaded through; tried first.
+        self.last_good_source: str | None = None
+        self._meta_store: Store[dict] = Store(
+            hass, 1, f"{DOMAIN}_{address.replace(':', '').lower()}_meta"
+        )
         # Empty until the first successful download; entities treat
         # last_reading=None as "no data yet".
         self.data = CuffData()
@@ -174,6 +184,8 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
         survives restarts, and the last known reading to show immediately
         after a restart instead of waiting for the next measurement.
         """
+        meta = await self._meta_store.async_load() or {}
+        self.last_good_source = meta.get("last_good_source")
         raw = await self._store.async_load() or []
         self.history = sorted(
             (Reading.from_dict(r) for r in raw), key=lambda r: r.timestamp
@@ -181,6 +193,102 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
         self._known = {r.identity() for r in self.history}
         if self.history:
             self.data = CuffData(last_reading=self.history[-1])
+
+    # ── Route selection ────────────────────────────────────────
+
+    def _ranked_routes(self, service_info: BluetoothServiceInfoBleak) -> list:
+        """
+        Return every connectable scanner that currently hears the cuff,
+        best candidate first.
+
+        Business intent: the cuff is only connectable for ~60 s, and each
+        household has several radios (rooms). Try the room the cuff was
+        last downloaded through first, then the strongest signal, and
+        never waste the window on a radio that can barely hear it.
+
+        Technical note: async_scanner_devices_by_address() lists every
+        scanner with a live sighting, each with its own BLEDevice and
+        RSSI. Sort key: last-known-good scanner first, then RSSI
+        descending. A scanner whose BLEDevice is bound to that scanner
+        makes habluetooth route the connection through it.
+        """
+        routes = list(
+            async_scanner_devices_by_address(self.hass, self.address, connectable=True)
+        )
+        routes.sort(
+            key=lambda sd: (
+                sd.scanner.source != self.last_good_source,
+                -(sd.advertisement.rssi if sd.advertisement.rssi is not None else -127),
+            )
+        )
+        return routes
+
+    async def _async_connect_best_route(
+        self, service_info: BluetoothServiceInfoBleak
+    ):
+        """
+        Connect through the ranked scanners, failing over on error.
+
+        Technical note: one establish_connection() attempt-pair per
+        scanner, each capped at ATTEMPT_TIMEOUT, all within CONNECT_BUDGET
+        seconds of the first advert. Rankings are re-read each round
+        because proxies come and go during the window. Raises the last
+        error if the budget runs out.
+        """
+        deadline = time.monotonic() + CONNECT_BUDGET
+        last_err: Exception | None = None
+        tried: dict[str, int] = {}
+        while time.monotonic() < deadline:
+            routes = self._ranked_routes(service_info)
+            if not routes:
+                fallback = async_ble_device_from_address(
+                    self.hass, self.address, connectable=True
+                )
+                if fallback is None:
+                    await asyncio.sleep(1.0)
+                    continue
+                self.logger.info("Cuff: no per-scanner info; using default route")
+                try:
+                    return await establish_connection(
+                        BleakClientWithServiceCache, fallback, self.address,
+                        max_attempts=2,
+                    )
+                except Exception as err:  # noqa: BLE001
+                    last_err = err
+                    await asyncio.sleep(1.0)
+                    continue
+            # Prefer a scanner we have tried least; ties keep rank order.
+            sd = min(routes, key=lambda r: tried.get(r.scanner.source, 0))
+            source = sd.scanner.source
+            tried[source] = tried.get(source, 0) + 1
+            self.logger.info(
+                "Cuff: connecting via %s (rssi %s, attempt %d, %d scanner(s) hear it: %s)",
+                source, sd.advertisement.rssi, tried[source], len(routes),
+                ", ".join(f"{r.scanner.source}@{r.advertisement.rssi}" for r in routes),
+            )
+            remaining = deadline - time.monotonic()
+            try:
+                async with asyncio.timeout(min(ATTEMPT_TIMEOUT, remaining)):
+                    client = await establish_connection(
+                        BleakClientWithServiceCache,
+                        sd.ble_device,
+                        self.address,
+                        max_attempts=2,
+                    )
+            except Exception as err:  # noqa: BLE001 - includes TimeoutError
+                last_err = err
+                self.logger.warning(
+                    "Cuff: connection via %s failed: %r", source, err
+                )
+                continue
+            self.last_good_source = source
+            self.hass.async_create_task(self._async_save_meta())
+            return client
+        raise last_err or TimeoutError("cuff not reachable within connect budget")
+
+    async def _async_save_meta(self) -> None:
+        """Persist the last-known-good scanner so the preference survives restarts."""
+        await self._meta_store.async_save({"last_good_source": self.last_good_source})
 
     # ── Advertisement trigger ──────────────────────────────────
 
@@ -257,42 +365,10 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
                     "reading %s rel=%d", reading.values, reading.relative_seconds
                 )
 
-        # The first advertisement may come from the weakest scanner. Give the
-        # other scanners/proxies a moment to report, then use HA's current
-        # best route to the device rather than the one in the first advert.
+        # Give every scanner/proxy a moment to report the cuff, then try them
+        # in preference order until one connects or the ~60 s window is spent.
         await asyncio.sleep(2.0)
-        latest_info = (
-            async_last_service_info(self.hass, self.address, connectable=True)
-            or service_info
-        )
-        ble_device = (
-            async_ble_device_from_address(self.hass, self.address, connectable=True)
-            or latest_info.device
-        )
-        self.logger.info(
-            "Cuff: connecting via %s (rssi %s; first advert was via %s, rssi %s)",
-            latest_info.source, latest_info.rssi, service_info.source, service_info.rssi,
-        )
-        try:
-            client = await establish_connection(
-                BleakClientWithServiceCache,
-                ble_device,
-                service_info.address,
-                max_attempts=4,
-                # Re-pick the best scanner/proxy on every retry instead of
-                # insisting on the one that just failed.
-                ble_device_callback=lambda: async_ble_device_from_address(
-                    self.hass, self.address, connectable=True
-                )
-                or ble_device,
-            )
-        except Exception as err:
-            # The base class logs only the FIRST failure after a success, so
-            # record every failed session here as well.
-            self.logger.warning(
-                "Cuff: connection via %s failed: %s", latest_info.source, err
-            )
-            raise
+        client = await self._async_connect_best_route(service_info)
         p = self.profile
         try:
             await client.start_notify(p.char_reading, _reading_handler)
