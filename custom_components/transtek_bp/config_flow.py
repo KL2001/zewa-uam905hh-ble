@@ -44,7 +44,12 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
+import voluptuous as vol
+
+from homeassistant.components.bluetooth import (
+    BluetoothServiceInfoBleak,
+    async_discovered_service_info,
+)
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_ADDRESS
 
@@ -74,6 +79,7 @@ class CuffConfigFlow(ConfigFlow, domain=DOMAIN):
         self._discovery_info: BluetoothServiceInfoBleak | None = None
         self._discovered_address: str | None = None
         self._profile_key: str | None = None
+        self._candidates: dict[str, tuple[str, str]] = {}  # address -> (profile key, label)
 
     async def async_step_bluetooth(
         self, discovery_info: BluetoothServiceInfoBleak
@@ -149,15 +155,51 @@ class CuffConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """
-        Handle an attempt to add the integration manually.
+        Manual setup: pick from supported cuffs HA has recently seen.
 
-        Business intent: the cuff is only discoverable via BLE
-        scanning — there is no IP address, hostname, or token to
-        enter manually. Direct users to ensure Bluetooth is active
-        and to take a measurement to make the device visible.
+        Business intent: auto-discovery is the normal path, but HA only
+        offers a discovered device when an advertisement first matches.
+        If that did not fire (or the card was dismissed), the user can
+        still add the cuff here, right after taking a measurement.
 
-        Technical note: aborting with "no_devices_found" causes HA
-        to display the corresponding message from translations/en.json,
-        informing the user what to do rather than showing a blank form.
+        Technical note: lists every service info currently held by HA's
+        Bluetooth layer (local adapter or proxies) whose advertised
+        service UUIDs match a registered profile and that is not already
+        configured. Aborts with no_devices_found if there are none.
         """
-        return self.async_abort(reason="no_devices_found")
+        if user_input is not None:
+            address = user_input[CONF_ADDRESS]
+            self._profile_key, _label = self._candidates[address]
+            self._discovered_address = address
+            await self.async_set_unique_id(address, raise_on_progress=False)
+            self._abort_if_unique_id_configured()
+            return self.async_create_entry(
+                title=PROFILES[self._profile_key].model,
+                data={CONF_ADDRESS: address, CONF_PROFILE: self._profile_key},
+            )
+
+        configured = self._async_current_ids()
+        self._candidates = {}
+        for info in async_discovered_service_info(self.hass, False):
+            if info.address in configured:
+                continue
+            profile = profile_for_service_uuids(info.service_uuids)
+            if profile is not None:
+                self._candidates[info.address] = (
+                    profile.key,
+                    f"{profile.model} ({info.address})",
+                )
+
+        if not self._candidates:
+            return self.async_abort(reason="no_devices_found")
+
+        return self.async_show_form(
+            step_id="user",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_ADDRESS): vol.In(
+                        {addr: label for addr, (_k, label) in self._candidates.items()}
+                    )
+                }
+            ),
+        )

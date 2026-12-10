@@ -5,6 +5,13 @@
       "bluetooth_confirm": {
         "title": "Blood pressure monitor detected",
         "description": "Set up your blood pressure monitor ({address}).\n\nNo pairing or PIN is required. Take a measurement on the cuff to make the device available for connection."
+      },
+      "user": {
+        "title": "Choose a blood pressure monitor",
+        "description": "Select a cuff Home Assistant has recently seen. Take a measurement first so the cuff is advertising.",
+        "data": {
+          "address": "Device"
+        }
       }
     },
     "abort": {
