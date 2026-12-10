@@ -92,6 +92,7 @@ from homeassistant.components.bluetooth import (
     BluetoothScanningMode,
     BluetoothServiceInfoBleak,
     async_ble_device_from_address,
+    async_last_service_info,
 )
 from homeassistant.components.bluetooth.active_update_coordinator import (
     ActiveBluetoothDataUpdateCoordinator,
@@ -100,6 +101,7 @@ from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
+from .stats import async_import_history
 from .models import CuffData, DeviceProfile, Reading
 
 # ──────────────────────────────────────────────────────────────
@@ -219,7 +221,7 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
         timestamps, and hand the result to the sensor entities.
 
         Technical note — session flow:
-          1. Connect with establish_connection() on service_info.device.
+          1. Pick HA's current best route to the device and connect with establish_connection().
           2. Subscribe to the profile's reading and marker characteristics.
           3. Wait up to 5 s for the a1 challenge on 00008a82
              (the first packet, a0[MAC]..., is only a connect notice).
@@ -255,13 +257,26 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
                     "reading %s rel=%d", reading.values, reading.relative_seconds
                 )
 
+        # The first advertisement may come from the weakest scanner. Give the
+        # other scanners/proxies a moment to report, then use HA's current
+        # best route to the device rather than the one in the first advert.
+        await asyncio.sleep(2.0)
+        latest_info = (
+            async_last_service_info(self.hass, self.address, connectable=True)
+            or service_info
+        )
+        ble_device = (
+            async_ble_device_from_address(self.hass, self.address, connectable=True)
+            or latest_info.device
+        )
         self.logger.info(
-            "Cuff: connecting via %s (rssi %s)", service_info.source, service_info.rssi
+            "Cuff: connecting via %s (rssi %s; first advert was via %s, rssi %s)",
+            latest_info.source, latest_info.rssi, service_info.source, service_info.rssi,
         )
         try:
             client = await establish_connection(
                 BleakClientWithServiceCache,
-                service_info.device,
+                ble_device,
                 service_info.address,
                 max_attempts=4,
                 # Re-pick the best scanner/proxy on every retry instead of
@@ -269,13 +284,13 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
                 ble_device_callback=lambda: async_ble_device_from_address(
                     self.hass, self.address, connectable=True
                 )
-                or service_info.device,
+                or ble_device,
             )
         except Exception as err:
             # The base class logs only the FIRST failure after a success, so
             # record every failed session here as well.
             self.logger.warning(
-                "Cuff: connection via %s failed: %s", service_info.source, err
+                "Cuff: connection via %s failed: %s", latest_info.source, err
             )
             raise
         p = self.profile
@@ -363,6 +378,10 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
         self.history.sort(key=lambda r: r.timestamp)
         self._store.async_delay_save(
             lambda: [r.as_dict() for r in self.history], 1.0
+        )
+
+        async_import_history(
+            self.hass, self.address, self.profile, self.history
         )
 
         latest = new[-1]

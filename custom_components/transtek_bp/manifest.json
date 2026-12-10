@@ -1,6 +1,9 @@
 {
   "domain": "transtek_bp",
   "name": "Transtek Bluetooth Blood Pressure Monitor",
+  "after_dependencies": [
+    "recorder"
+  ],
   "bluetooth": [
     {
       "service_uuid": "00007809-0000-1000-8000-00805f9b34fb"

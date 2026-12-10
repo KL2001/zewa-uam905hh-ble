@@ -38,6 +38,7 @@ from homeassistant.core import HomeAssistant
 
 from .const import CONF_PROFILE
 from .coordinator import CuffCoordinator
+from .stats import async_import_history
 from .profiles import PROFILES
 
 _LOGGER = logging.getLogger(__name__)
@@ -75,6 +76,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: CuffConfigEntry) -> bool
     # Register sensor entities BEFORE starting the coordinator so they are
     # ready to receive the first update when a reading arrives.
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    # Re-import stored readings as long-term statistics at their real times.
+    async_import_history(hass, address, profile, coordinator.history)
 
     # Start the coordinator (begins watching for BLE advertisements).
     # Registered via async_on_unload so it is cleanly stopped on removal.
