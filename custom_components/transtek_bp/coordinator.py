@@ -90,6 +90,7 @@ from datetime import datetime, timedelta
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
 from homeassistant.components.bluetooth import (
+    BluetoothChange,
     BluetoothScanningMode,
     BluetoothServiceInfoBleak,
     async_ble_device_from_address,
@@ -98,7 +99,7 @@ from homeassistant.components.bluetooth import (
 from homeassistant.components.bluetooth.active_update_coordinator import (
     ActiveBluetoothDataUpdateCoordinator,
 )
-from homeassistant.core import CoreState, HomeAssistant
+from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -163,6 +164,8 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
         # Set by the Sync-clock switch; when True the cuff's clock is set to
         # the host's local time during each download (default off).
         self.sync_clock = False
+        self._busy = False  # a download session is running
+        self._last_advert_log = 0.0  # rate limit for the per-advert log line
         # Durable, timestamped history of every distinct reading ever seen.
         self.history: list[Reading] = []
         self._known: set[tuple] = set()
@@ -401,31 +404,86 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
         one so a download that just succeeded is not repeated while
         the cuff is still shutting down.
         """
-        # Logged at INFO on purpose: if downloads stop, this line tells us
-        # whether HA still sees the cuff's advertisements and why it declines.
         want = (
             self.download_enabled
+            and not self._busy
             and self.hass.state is CoreState.running
             and (seconds_since_last_poll is None or seconds_since_last_poll >= 15.0)
         )
-        self.logger.info(
-            "Cuff: advert via %s rssi %s connectable=%s; since last poll %s s; "
-            "auto-download %s -> %s",
-            service_info.source,
-            service_info.rssi,
-            service_info.connectable,
-            None if seconds_since_last_poll is None else round(seconds_since_last_poll),
-            "on" if self.download_enabled else "off",
-            "download" if want else "skip",
-        )
+        # INFO on purpose, but rate-limited: the cuff advertises many times a
+        # second through several proxies. Decisions to download always log.
+        now = time.monotonic()
+        if want or now - self._last_advert_log >= 30.0:
+            self._last_advert_log = now
+            self.logger.info(
+                "Cuff: advert via %s rssi %s connectable=%s; since last poll %s s; "
+                "auto-download %s%s -> %s",
+                service_info.source,
+                service_info.rssi,
+                service_info.connectable,
+                None if seconds_since_last_poll is None else round(seconds_since_last_poll),
+                "on" if self.download_enabled else "off",
+                ", busy" if self._busy else "",
+                "download" if want else "skip",
+            )
         return want
+
+    # ── Advertisement delivery ─────────────────────────────────
+
+    @callback
+    def _async_start(self) -> None:
+        """
+        Start the base callbacks, plus a per-advertisement subscription.
+
+        Business intent: every measurement must trigger a download, however
+        similar its advertisement is to the last one.
+
+        Technical note: HA's normal callbacks fire only when an advertisement's
+        content CHANGES (habluetooth drops identical repeats until the device
+        has gone unavailable). The cuff advertises the same content each time,
+        so after one download the next measurement was never delivered to us
+        until a reload. habluetooth's per-address callback fires for every
+        packet, so we also subscribe to that and feed the same handler.
+        """
+        super()._async_start()
+        try:
+            from habluetooth import get_manager
+
+            unsub = get_manager().async_register_advertisement_callback(
+                self._async_every_advert, self.address
+            )
+        except Exception as err:  # noqa: BLE001 - older HA: keep the base behaviour
+            self.logger.warning(
+                "Cuff: per-advert callbacks unavailable (%s); repeat "
+                "measurements may need an integration reload",
+                err,
+            )
+            return
+        self._on_stop.append(unsub)
+
+    @callback
+    def _async_every_advert(self, service_info: BluetoothServiceInfoBleak) -> None:
+        """Handle an advertisement, including repeats HA would have dropped."""
+        self._async_handle_bluetooth_event(service_info, BluetoothChange.ADVERTISEMENT)
+
+    async def _async_download(self, service_info: BluetoothServiceInfoBleak) -> CuffData:
+        """Run one session; never two at once (adverts arrive from many proxies)."""
+        if self._busy:
+            return self.data
+        self._busy = True
+        try:
+            return await self._async_download_session(service_info)
+        finally:
+            self._busy = False
 
     # ── Active connection and data retrieval ───────────────────
 
     # NOTE: do not rename this to _async_poll. The base class has its own
     # _async_poll(self) which the poll debouncer calls; shadowing it breaks
     # polling (TypeError: missing 'service_info').
-    async def _async_download(self, service_info: BluetoothServiceInfoBleak) -> CuffData:
+    async def _async_download_session(
+        self, service_info: BluetoothServiceInfoBleak
+    ) -> CuffData:
         """
         Perform one complete measurement download session.
 
