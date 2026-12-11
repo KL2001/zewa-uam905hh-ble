@@ -401,9 +401,24 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
         one so a download that just succeeded is not repeated while
         the cuff is still shutting down.
         """
-        if not self.download_enabled or self.hass.state is not CoreState.running:
-            return False
-        return seconds_since_last_poll is None or seconds_since_last_poll >= 15.0
+        # Logged at INFO on purpose: if downloads stop, this line tells us
+        # whether HA still sees the cuff's advertisements and why it declines.
+        want = (
+            self.download_enabled
+            and self.hass.state is CoreState.running
+            and (seconds_since_last_poll is None or seconds_since_last_poll >= 15.0)
+        )
+        self.logger.info(
+            "Cuff: advert via %s rssi %s connectable=%s; since last poll %s s; "
+            "auto-download %s -> %s",
+            service_info.source,
+            service_info.rssi,
+            service_info.connectable,
+            None if seconds_since_last_poll is None else round(seconds_since_last_poll),
+            "on" if self.download_enabled else "off",
+            "download" if want else "skip",
+        )
+        return want
 
     # ── Active connection and data retrieval ───────────────────
 
