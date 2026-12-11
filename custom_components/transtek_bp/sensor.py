@@ -59,6 +59,8 @@ has_entity_name = True: tells HA that entity names are relative to
 """
 from __future__ import annotations
 
+from datetime import timedelta
+
 from homeassistant.components.bluetooth.passive_update_coordinator import (
     PassiveBluetoothCoordinatorEntity,
 )
@@ -157,7 +159,7 @@ class CuffSensorEntity(PassiveBluetoothCoordinatorEntity[CuffCoordinator], Senso
         )
 
     @property
-    def native_value(self) -> int | float | None:
+    def native_value(self) -> int | float | str | None:
         """
         Return the current sensor value.
 
@@ -171,7 +173,11 @@ class CuffSensorEntity(PassiveBluetoothCoordinatorEntity[CuffCoordinator], Senso
         reading = self.coordinator.data.last_reading
         if reading is None:
             return None
-        return reading.values.get(self.entity_description.key)
+        value = reading.values.get(self.entity_description.key)
+        describe = self.coordinator.profile.describe_status
+        if self.entity_description.key == "measurement_status" and describe and value is not None:
+            return describe(int(value))[0]
+        return value
 
     @property
     def extra_state_attributes(self) -> dict:
@@ -192,10 +198,22 @@ class CuffSensorEntity(PassiveBluetoothCoordinatorEntity[CuffCoordinator], Senso
         reading: Reading | None = self.coordinator.data.last_reading
         if reading is None:
             return {}
-        return {
+        attrs: dict = {
             "last_measurement": reading.timestamp.isoformat(),
             "relative_seconds": reading.relative_seconds,
         }
+        profile = self.coordinator.profile
+        if reading.cuff_seconds is not None:
+            attrs["cuff_seconds"] = reading.cuff_seconds
+            if profile.cuff_epoch is not None:
+                attrs["cuff_clock"] = (
+                    profile.cuff_epoch + timedelta(seconds=reading.cuff_seconds)
+                ).isoformat()
+        raw = reading.values.get("measurement_status")
+        if self.entity_description.key == "measurement_status" and profile.describe_status and raw is not None:
+            attrs["raw"] = int(raw)
+            attrs.update(profile.describe_status(int(raw))[1])
+        return attrs
 
     @property
     def available(self) -> bool:

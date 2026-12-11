@@ -44,9 +44,11 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Add the auto-download switch for this cuff."""
-    async_add_entities(
-        [AutoDownloadSwitch(entry.runtime_data, entry.data[CONF_ADDRESS])]
-    )
+    address = entry.data[CONF_ADDRESS]
+    entities: list[SwitchEntity] = [AutoDownloadSwitch(entry.runtime_data, address)]
+    if entry.runtime_data.profile.cuff_epoch is not None:  # model can set its clock
+        entities.append(SyncClockSwitch(entry.runtime_data, address))
+    async_add_entities(entities)
 
 
 class AutoDownloadSwitch(SwitchEntity, RestoreEntity):
@@ -84,4 +86,54 @@ class AutoDownloadSwitch(SwitchEntity, RestoreEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._coordinator.download_enabled = False
+        self.async_write_ha_state()
+
+
+class SyncClockSwitch(SwitchEntity, RestoreEntity):
+    """
+    On = set the cuff's clock to Home Assistant's local time on every download.
+
+    Business intent: the cuff has no battery-backed clock and drifts; the
+    vendor app corrects it on every sync. Off by default because it changes
+    state on the device.
+
+    Technical note: while on, the coordinator answers the cuff's challenge
+    with the vendor-app sequence (0x20 response, 0x02 local time). Readings
+    already on the cuff keep the (old) clock they were stamped with; the
+    download converts them using the challenge, so their host timestamps stay
+    correct.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "Sync cuff clock"
+    _attr_icon = "mdi:clock-check"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_should_poll = False
+
+    def __init__(self, coordinator: CuffCoordinator, address: str) -> None:
+        self._coordinator = coordinator
+        self._attr_unique_id = f"{DOMAIN}_{address.replace(':', '')}_sync_clock"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, address)},
+            name=coordinator.profile.model,
+            manufacturer=coordinator.profile.manufacturer,
+            model=coordinator.profile.model,
+        )
+
+    @property
+    def is_on(self) -> bool:
+        return self._coordinator.sync_clock
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the last choice after a restart (default off)."""
+        await super().async_added_to_hass()
+        if (last := await self.async_get_last_state()) is not None:
+            self._coordinator.sync_clock = last.state == "on"
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        self._coordinator.sync_clock = True
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        self._coordinator.sync_clock = False
         self.async_write_ha_state()

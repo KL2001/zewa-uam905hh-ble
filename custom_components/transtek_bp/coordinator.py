@@ -100,6 +100,7 @@ from homeassistant.components.bluetooth.active_update_coordinator import (
 )
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .stats import async_import_history
@@ -159,6 +160,9 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
         self.profile = profile
         # Set by the Auto-download switch; when False no connection is made.
         self.download_enabled = True
+        # Set by the Sync-clock switch; when True the cuff's clock is set to
+        # the host's local time during each download (default off).
+        self.sync_clock = False
         # Durable, timestamped history of every distinct reading ever seen.
         self.history: list[Reading] = []
         self._known: set[tuple] = set()
@@ -290,6 +294,92 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
         """Persist the last-known-good scanner so the preference survives restarts."""
         await self._meta_store.async_save({"last_good_source": self.last_good_source})
 
+    # ── Handshake and timestamps ───────────────────────────────
+
+    def _session_writes(
+        self, p: DeviceProfile, challenge: bytes | None, cuff_clock: int | None
+    ) -> list[bytes]:
+        """
+        Build the writes that answer the cuff's challenge.
+
+        Business intent: always unlock the cuff so it releases readings;
+        optionally also correct its clock, as the vendor app does on every
+        sync.
+
+        Technical note: default = echo the cuff's own clock (unlocks, changes
+        nothing — the behaviour of 1.0.x). With sync_clock on: challenge
+        response (0x20) then the 0x02 time command carrying the host's local
+        wall-clock seconds since 2010-01-01.
+        """
+        if cuff_clock is not None:
+            host_local = dt_util.now().replace(tzinfo=None)
+            if p.cuff_epoch is not None:
+                drift = cuff_clock - int((host_local - p.cuff_epoch).total_seconds())
+                self.logger.info(
+                    "Cuff: clock reads %s, host %s (cuff is %+d s from host)",
+                    (p.cuff_epoch + timedelta(seconds=cuff_clock)).strftime("%Y-%m-%d %H:%M:%S"),
+                    host_local.strftime("%Y-%m-%d %H:%M:%S"),
+                    drift,
+                )
+            if self.sync_clock:
+                writes: list[bytes] = []
+                response = p.auth_response(self.address, cuff_clock)
+                if response:
+                    writes.append(response)
+                command = p.set_time_command(host_local)
+                if command:
+                    writes.append(command)
+                    self.logger.info("Cuff: setting cuff clock to host time")
+                    return writes
+        unlock = p.compute_unlock(challenge)
+        return [unlock] if unlock is not None else []
+
+    @staticmethod
+    def _stamp(reading: Reading) -> int:
+        """Best available ordering key for a reading."""
+        return reading.cuff_seconds if reading.cuff_seconds is not None else reading.relative_seconds
+
+    def _anchor_timestamps(
+        self,
+        batch: list[Reading],
+        cuff_clock: int | None,
+        cuff_clock_host: datetime | None,
+    ) -> None:
+        """
+        Convert each reading's cuff time into a host-clock timestamp.
+
+        Business intent: history must show when each measurement really
+        happened, even when several were waiting on the cuff, and even if
+        the cuff clock is wrong.
+
+        Technical note: the challenge reports the cuff's clock at a moment
+        we also know on the host clock. A reading taken (clock - t) seconds
+        before that moment happened at host_time - (clock - t); any constant
+        error in the cuff clock cancels. Cuff times are minute-resolution.
+        Fallback without a challenge: anchor the newest reading to "now".
+        """
+        stamped = [r for r in batch if r.cuff_seconds is not None]
+        if cuff_clock is not None and cuff_clock_host is not None and len(stamped) == len(batch):
+            for reading in batch:
+                age = cuff_clock - reading.cuff_seconds
+                if age < 0:
+                    # Stamped later than the cuff's clock now says: the clock
+                    # was changed (for example by the phone app) after this
+                    # reading. Its true age is unknowable; use the session time.
+                    self.logger.warning(
+                        "Cuff: reading stamped %d s in the future of the cuff "
+                        "clock (clock was changed since); timestamp set to now",
+                        -age,
+                    )
+                    age = 0
+                reading.timestamp = cuff_clock_host - timedelta(seconds=age)
+            return
+        anchor = batch[-1]
+        anchor_time = datetime.now().astimezone()
+        for reading in batch:
+            delta = max(0, self._stamp(anchor) - self._stamp(reading))
+            reading.timestamp = anchor_time - timedelta(seconds=delta)
+
     # ── Advertisement trigger ──────────────────────────────────
 
     def _needs_poll(
@@ -345,14 +435,18 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
         the next advertisement, so we let connection failures propagate.
         """
         challenge: bytes | None = None
+        cuff_clock: int | None = None  # cuff clock carried by the challenge
+        cuff_clock_host: datetime | None = None  # host time it arrived
         challenge_event = asyncio.Event()
         batch: list[Reading] = []
 
         def _marker_handler(_sender: object, data: bytes) -> None:
             """Capture the a1-prefixed session challenge; ignore a0 connect notices."""
-            nonlocal challenge
+            nonlocal challenge, cuff_clock, cuff_clock_host
             if self.profile.is_challenge(bytes(data)):
                 challenge = bytes(data)
+                cuff_clock = self.profile.challenge_clock(challenge)
+                cuff_clock_host = datetime.now().astimezone()
                 challenge_event.set()
                 self.logger.debug("challenge received: %s", challenge[:5].hex())
 
@@ -362,7 +456,7 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
             if reading:
                 batch.append(reading)
                 self.logger.debug(
-                    "reading %s rel=%d", reading.values, reading.relative_seconds
+                    "reading %s cuff_seconds=%s", reading.values, reading.cuff_seconds
                 )
 
         # Give every scanner/proxy a moment to report the cuff, then try them
@@ -391,10 +485,10 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
                 self.logger.debug("disconnected before unlock could be sent")
                 return self.data
 
-            unlock = p.compute_unlock(challenge)
-            if unlock is not None and p.char_write:
-                self.logger.debug("sending unlock %s", unlock.hex())
-                await client.write_gatt_char(p.char_write, unlock, response=True)
+            if p.char_write:
+                for payload in self._session_writes(p, challenge, cuff_clock):
+                    self.logger.debug("writing %s", payload.hex())
+                    await client.write_gatt_char(p.char_write, payload, response=True)
 
             # Device disconnects when done; allow time for the dump.
             for _ in range(p.session_timeout):
@@ -412,29 +506,22 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
             self.logger.debug("session complete — no readings received")
             return self.data
 
-        # Anchor timestamps to the host clock (device clock is unreliable).
-        anchor = batch[-1]
-        anchor_time = datetime.now().astimezone()
-        for reading in batch:
-            # Negative delta means the device counter restarted between
-            # readings; we cannot back-date those, so leave them at anchor time.
-            delta = max(0, anchor.relative_seconds - reading.relative_seconds)
-            reading.timestamp = anchor_time - timedelta(seconds=delta)
+        self._anchor_timestamps(batch, cuff_clock, cuff_clock_host)
 
         for i in range(1, len(batch)):
-            if batch[i].relative_seconds < batch[i - 1].relative_seconds:
+            if self._stamp(batch[i]) < self._stamp(batch[i - 1]):
                 self.logger.warning(
-                    "non-monotonic relative_seconds at reading %d "
-                    "(rel=%d < prev rel=%d) — batch timestamps may be inaccurate",
-                    i, batch[i].relative_seconds, batch[i - 1].relative_seconds,
+                    "non-monotonic cuff times at reading %d "
+                    "(%s < previous %s) — batch timestamps may be inaccurate",
+                    i, self._stamp(batch[i]), self._stamp(batch[i - 1]),
                 )
                 break
 
         # Log everything the cuff sent so a batch can always be audited.
         for i, reading in enumerate(batch):
             self.logger.info(
-                "Cuff: batch[%d/%d] %s rel=%d -> %s",
-                i + 1, len(batch), reading.values, reading.relative_seconds,
+                "Cuff: batch[%d/%d] %s cuff_seconds=%s -> %s",
+                i + 1, len(batch), reading.values, reading.cuff_seconds,
                 reading.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
             )
 
