@@ -10,14 +10,16 @@ This project is licensed under the **GNU General Public License v3.0**. See [`LI
 
 ## AI Collaboration Disclosure
 
-The protocol reverse-engineering, analysis, and code in this repository were developed through an extended collaborative session with **Claude Sonnet 4.6** (Anthropic), working interactively alongside the human author to capture, decode, and test the device's Bluetooth protocol. This is noted here in the interest of transparency about how this project was produced.
+The protocol reverse-engineering, analysis, and code in this repository were developed through an extended collaborative session with **Claude Sonnet 4.6** (Anthropic), working interactively alongside the human author to capture, decode, and test the device's Bluetooth protocol. The Home Assistant integration (`custom_components/transtek_bp/`) was developed in later sessions with Claude (Anthropic) against the real Home Assistant 2026.12 source and tested on the author's own cuff. This is noted here in the interest of transparency about how this project was produced.
 
 ## What's in this repository
 
 - **This README** — the full protocol documentation: device behavior, GATT structure, data format, and known limitations.
-- [`zewa_listener.py`](./zewa_listener.py) — a working, minimal client that watches for the device, retrieves new readings as they're taken, computes usable timestamps, and logs them locally.
+- [`zewa_listener.py`](./zewa_listener.py) — a working, minimal standalone client that watches for the device, retrieves new readings as they're taken, computes usable timestamps, and logs them locally.
+- [`custom_components/transtek_bp/`](./custom_components/transtek_bp/) — a **Home Assistant integration** (domain `transtek_bp`) for this cuff and, by design, other Transtek-based BLE cuffs. See [Home Assistant integration](#home-assistant-integration).
+- [`ROADMAP.md`](./ROADMAP.md) — open questions, test plans and ideas that are not done yet.
 
-## Quick start
+## Quick start (standalone Python)
 
 ```bash
 pip install bleak
@@ -25,6 +27,37 @@ python3 zewa_listener.py
 ```
 
 Take a reading on the cuff. The listener will detect the device, connect, retrieve the new reading, and print/log it. Readings are appended to a local JSON Lines file (`zewa_readings.jsonl` by default; override with `--log-file`).
+
+## Home Assistant integration
+
+Requires Home Assistant 2026.12 or newer with the Bluetooth integration. A local adapter or ESPHome Bluetooth proxies both work; proxies in several rooms are used automatically.
+
+**Install (Marketplace, formerly HACS):** add `https://github.com/KL2001/zewa-uam905hh-ble` as a custom repository of type *Integration*, download it, restart Home Assistant, then take a reading. The cuff is discovered automatically and appears under *Settings → Devices & services*. If it is not discovered, use *Add integration → Transtek Bluetooth Blood Pressure Monitor* and pick it from the list of recently seen cuffs.
+
+**What you get**
+
+| Entity | Notes |
+|---|---|
+| Systolic / Diastolic pressure | mmHg. No device class on purpose, so HA does not convert to inHg for US users. |
+| Pulse rate | bpm |
+| Measurement status | Raw status byte, see [Status byte](#status-byte-byte-14). |
+| Auto-download (switch, config category) | Turn off to let readings accumulate on the cuff or to let the phone app sync. |
+
+- **Trigger:** the cuff's advertisement. There is no polling. After a measurement the cuff is connectable for about 60 seconds; the integration connects, unlocks, collects every pending reading and disconnects.
+- **Routing:** every scanner that currently hears the cuff is ranked (last scanner that worked first, then strongest signal) and tried in turn within the window, so a weak local adapter does not block a proxy in the right room.
+- **History:** every reading is stored with a host-time timestamp, de-duplicated, and survives restarts. Readings are also imported as hourly long-term statistics. A `transtek_bp_reading` event fires for each new reading.
+- **Time:** the cuff's date is meaningless and its clock drifts; only host time is used (see Section 7).
+
+### Supported models
+
+| Model | Status |
+|---|---|
+| Zewa UAM-905HH / Hello Heart (Transtek 995BT001) | Working, tested |
+| Other Transtek BLE cuffs | Not tested. Adding one means a profile file in `profiles/`, a registry entry and a `bluetooth` matcher in `manifest.json`. |
+
+### Important behavior: readings are delivered once
+
+The cuff **does not re-send a reading once it has been delivered** to any client. If the phone app (or anything else) syncs first, Home Assistant never sees those readings, and the reverse. Readings that nobody has downloaded stay on the cuff and arrive together, oldest first, on the next successful session. Use the Auto-download switch deliberately if you also use the phone app.
 
 **Important — read the Device Clock section below before relying on timestamps.** The device has no functioning real-time clock of its own; this client computes timestamps using your computer's clock instead. See Section 7.
 
@@ -89,11 +122,31 @@ All vendor-specific UUIDs use the standard `0000xxxx-0000-1000-8000-00805f9b34fb
    unlock:     02  b4  b3  b2  b1
    ```
    Example: challenge `a1 1e fd a9 2e 00...` → unlock `02 2e a9 fd 1e`
+
+   The challenge bytes are the **cuff's current clock** (big-endian seconds since 2010-01-01, Section 7). Echoing it back, little-endian, is a valid `0x02` "set time" command that sets the clock to the value it already had, so it unlocks the readings without changing anything.
 5. Write the computed 5-byte unlock command to `00008a81`.
 6. Reading(s) arrive as notifications on `00008a91` (format: Section 6).
 7. The device disconnects on its own shortly after — normal end-of-data behavior. **A download session is a one-shot operation per connection.**
 
-Note: a hardcoded fallback value (`02 af 95 f9 1e`) works in some sessions by coincidence but is not reliable across different sessions. Always derive the unlock from the challenge.
+Note: a hardcoded fallback value (`02 af 95 f9 1e`) only works if the cuff clock happens to match. Always derive the unlock from the challenge.
+
+### The full app handshake (decoded)
+
+Command names come from the Hello Heart app's `TranstekDevice` class; the byte layouts were confirmed against sniffer captures. Writes go to `00008a81`, cuff packets arrive on `00008a82`.
+
+| Cmd | Direction | Payload | Meaning |
+|---|---|---|---|
+| `a0` | cuff → app | `a0` + MAC bytes | PUSH_PASSWORD, a connect notice |
+| `a1` | cuff → app | `a1` + 4 bytes big-endian | PUSH_CHALLENGE: the cuff's current clock |
+| `20` | app → cuff | `20` + 4 bytes | CHALLENGE_RESPONSE = password XOR challenge bytes. Password = first 4 bytes of the MAC reversed (`CD:60:35:12:48:A2` → `a2 48 12 35`). Verified on every capture. |
+| `02` | app → cuff | `02` + 4 bytes little-endian | COMMAND_UTC: seconds since 2010-01-01 00:00 on the phone's local wall clock. **Sets the cuff clock and releases the readings.** |
+| `21` | app → cuff | `21` + 4 random bytes | BROADCAST_ID, pairing only; not needed for reading |
+| `51` | app → cuff | `51` + 14 zero bytes | USER_INFO (zeros) |
+| `22` | app → cuff | `22` | DISCONNECT |
+
+Order seen in an app session (about 2.7 s): enable indications, `a1` challenge, `20` response, read the Device Information strings, `02` time, `51`; the cuff then ends the link itself.
+
+Device Information: manufacturer `Transtek`, model `995BT001`, serial `A248123560CD` (the MAC reversed, in hex).
 
 ### What's NOT needed for reading retrieval (but appears in the full app sequence)
 
@@ -120,10 +173,11 @@ Characteristic `00008a91`, ATT opcode `0x1d` (Handle Value Notification). 17-byt
 | `1–2` | **Systolic pressure** | uint16 LE | |
 | `3–4` | **Diastolic pressure** | uint16 LE | |
 | `5–6` | Mean Arterial Pressure (inferred) | uint16 LE | Plausible given physiological range; not independently verified against a ground-truth MAP value |
-| `7–8` | Relative timestamp (seconds) | uint16 LE | Reliable for ordering/spacing readings *within* one session only. **Not reliable as an absolute timestamp** — see Section 7. |
-| `9–10` | Variable (was previously assumed fixed) | 2 bytes | Values observed: `f9 1e` (most sessions), `2b 0d` (post-reset session). Not understood; does not appear to affect decoding correctness when ignored. |
+| `7–10` | **Cuff clock at measurement** | uint32 LE | Seconds since 2010-01-01 00:00 on the cuff's own wall clock. Decoded values land exactly on the minute. (Earlier versions of this document read bytes 7–8 as a 16-bit "relative seconds" counter and bytes 9–10 as a "device state" indicator; those were the low and high halves of this one value. The 16-bit truncation wraps every 18.2 h, which explained the odd jumps seen before.) |
 | `11–12` | **Pulse rate** | uint16 LE | |
-| `13–16` | Fixed flags/padding | `01 00 00 00` | Constant across all observed samples |
+| `13` | Fixed | `0x01` | Constant across all observed samples |
+| `14` | **Status flags** | bitfield | `0` normal; bit 2 = irregular heartbeat, bit 0 = movement. See below. |
+| `15–16` | Padding | `00 00` | Constant across all observed samples |
 
 ### Decoding recommendation
 ```python
@@ -133,44 +187,68 @@ def try_parse_reading(data: bytes):
     systolic = int.from_bytes(data[1:3], "little")
     diastolic = int.from_bytes(data[3:5], "little")
     pulse = int.from_bytes(data[11:13], "little")
-    relative_seconds = int.from_bytes(data[7:9], "little")
-    # Plausibility guard, since bytes 9-10 are no longer trusted as a fixed check
+    cuff_seconds = int.from_bytes(data[7:11], "little")   # since 2010-01-01
+    # Plausibility guard
     if not (50 <= systolic <= 250): return None
     if not (30 <= diastolic <= 200): return None
     if not (30 <= pulse <= 220): return None
     return {"systolic": systolic, "diastolic": diastolic, "pulse": pulse,
-            "relative_seconds": relative_seconds}
+            "cuff_seconds": cuff_seconds, "status": data[14]}
 ```
+
+### Status byte (byte 14)
+
+Observed values so far: `0` (most readings), `1` and `4` (one reading each). They are different single bits, so this is a bitfield of independent conditions, not an error code. It is not related to pulse or pressure level (the highest pulses recorded, 101 and 102 bpm, were status `0`).
+
+The cuff's display manual lists two measurement warnings that match: **"Shocking reminder"** (hand with motion lines: movement during the measurement makes the result inaccurate) and **"Irregular heartbeat"** (two overlapping hearts). A reading that showed the overlapping-hearts icon had status `4`.
+
+| Bit | Value | Meaning | Confidence |
+|---|---|---|---|
+| 2 | `0x04` | Irregular heartbeat detected | **Confirmed** (two readings, both showed the hearts icon) |
+| 0 | `0x01` | Movement / "shocking reminder" | Inferred by elimination, **not yet confirmed** |
+
+Bits 1 and 3–7 have not been seen. Treat the meanings as provisional until the test plan in `ROADMAP.md` has been run.
+
+### Delivery and batching (confirmed)
+
+- A reading is delivered **once**; the cuff does not re-send it. Undelivered readings accumulate (the cuff keeps up to about 60 in its own memory) and are sent as one batch, oldest first, in the next successful session.
+- The last reading in a batch is the newest. Timestamps derived as in Section 7 match the cuff's own clock to the second.
+- The cuff is silent for about 43 s while measuring, is connectable for about 60 s afterwards, and powers off sooner after a successful read.
+- The cuff's own on-screen memory shows its stored readings with its internal (unreliable) date, e.g. `2017-01-01` with a plausible time. Whether any BLE command exposes that stored history is unknown.
 
 This format has been validated against well over a dozen independently-verified readings (matched to ground truth values noted at time of measurement) across multiple people, multiple sessions, and one full device reset, with zero decode errors using the above logic.
 
-## 7. Device Clock: Confirmed Unreliable Without App — Use Host Time Instead
+## 7. Device Clock and Timestamps
 
-**Bottom line: the device has no usable clock of its own without the original app. Any standalone client must timestamp readings using the host computer's clock at time of retrieval.**
+**The cuff keeps a real clock while powered, reports it in every session, and the phone app sets it. A client can get exact timestamps from the host clock and the cuff's own numbers, even when the cuff clock is wrong.**
 
-This was thoroughly investigated. The findings are conclusive enough to stop further analytical work without better capture tooling.
+### Facts
 
-### What is confirmed
+- **Epoch and scale.** Cuff time is seconds since 2010-01-01 00:00 on a local wall clock (the app computes it as the moment's difference from `utc([2010,0,1])` plus the phone's UTC offset). Readings carry it in bytes 7–10; the challenge carries "now" in the same unit (big-endian).
+- **No battery-backed clock.** After a full power drain the cuff shows its default `2017-01-01 12:00 AM`. It keeps that date until something sets it, which is why its on-screen history can show 2017.
+- **The app sets the clock every session** with `02` + local time (Section 5). A client that only echoes the challenge never changes it.
+- **Daylight saving.** The app formula uses the phone's local offset, so a DST-aware wall clock is expected. Two June captures lined up with UTC−6 and showed no one-hour shift, which is unexplained and unverified.
 
-- **No RTC battery backup.** A full battery-drain test (batteries removed, power button held to discharge capacitors) reset the device's displayed date/time to the factory default `2017-01-01 12:00 AM`, confirming no persistent real-time clock survives power loss.
-- **`relative_seconds` (Section 6, bytes 7–8) is reliable for relative spacing within one session only.** Two readings taken N seconds apart in the same session consistently show a `relative_seconds` delta of exactly N. This does not hold across sessions or power cycles.
-- **Bytes [9:11] of the reading payload reflect device internal state,** not a fixed protocol constant. Observed values: `f9 1e` (prior valid sessions), `fd 1e` (different state), `2b 0d` (post battery-reset). The challenge marker prefix on `00008a82` tracks the same state (`a1 1e f9`, `a1 1e fd`, `a1 0d 2b`).
-- **The official app does set the clock correctly** — confirmed via repeated testing. After a battery reset, a single app sync restores the correct date and time.
-- **A minimal client (sending only the unlock command) does NOT set the clock** — confirmed by running the listener script through many sessions with no effect on the device's displayed time.
-- **Write `0x20` (first byte always `0xbc`, remaining 4 bytes session-specific) is required for clock-setting.** The app sends this write in every session. Its payload encoding was extensively investigated but not decoded — it does not match any obvious timestamp encoding (unix timestamp, seconds since 2017-01-01, or any epoch/timezone combination tried). It likely involves server-side state from the Hello Heart/Transtek cloud backend, making it opaque from BLE captures alone.
-- **Write `0x51 00...` (all zeros body) is NOT the clock-set command.** Confirmed: the body is all zeros in every captured session, it cannot be encoding a time value.
-- **Write `0x22` behaves differently in the app's context than when sent by a minimal client.** When a minimal client sends `0x22`, the device disconnects immediately. When the app sends `0x22` (after the full `0x20`/`0x21`/unlock/`0x51` sequence), the device stays connected — evidenced by a second `0x20` write appearing 59ms later in the same connection (too fast for a full reconnect). This suggests the earlier writes change the device's operating mode before `0x22` is interpreted.
+### Recommended timestamp method
 
-### Why the payload encoding is unknown
+Record the host time when the challenge arrives, then for each reading:
 
-Multiple BLE captures were attempted to observe the full app write sequence including `0x20`. The single-dongle nRF52840 sniffer reliably missed the app's CONNECT_IND in most attempts, following either a different device or nothing. The captures that did contain app sessions showed the `0x20` payload varying per session in a way that resists all tested decoding approaches. A two-dongle capture with better channel coverage would be required to reliably capture enough (payload, real-time) pairs to determine the encoding.
+```
+age        = challenge_clock - reading.cuff_seconds
+timestamp  = host_time_at_challenge - age
+```
 
-### Recommended approach for any client implementation
+Only differences are used, so a wrong cuff clock does not matter. Accuracy is about a second (the cuff stamps readings to the minute; the challenge arrives about 1–2 s after connecting). Example: challenge clock 20:51:22 and reading stamp 20:51:00 means the reading was taken 22 s before the session.
 
-1. Use the **host computer's clock** at the moment of reading retrieval as the authoritative timestamp.
-2. For batches of readings from one download: anchor the **last received reading** to host time, back-calculate earlier readings using `relative_seconds` deltas.
-3. Flag any batch where `relative_seconds` is not monotonically increasing (see Section 5).
-4. Do not use the device's own displayed clock or `relative_seconds` as an absolute timestamp across different sessions.
+If the clock was changed by the app after a reading was taken, that reading's stamp can be later than the challenge clock. Its true age is unknowable; use the session time and flag it.
+
+### Setting the cuff clock (optional)
+
+Send `20` + (password XOR challenge), then `02` + little-endian seconds since 2010-01-01 of the host's local wall clock. The Home Assistant integration offers this as an off-by-default "Sync cuff clock" switch.
+
+### Things that did not work
+
+- The phone's Bluetooth HCI snoop log is empty on the test phone (OnePlus, ColorOS 13): its `BT_HCI_*.cfa` files are header-only. A two-dongle nRF52840 sniffer, one per side of the connection, captured the sessions instead.
 
 ---
 
@@ -181,11 +259,14 @@ These remain unresolved but do not affect normal reading retrieval:
 1. **The ~44-byte high-entropy advertisement payload** (Section 2) — purpose unknown.
 2. **`00008a90`** consistently reads `00 00` — purpose unknown.
 3. **`00008a92`** never observed to send any data — likely vestigial.
-4. **The `0x20` write payload encoding** — required for clock-setting but not decoded. First byte is always `0xbc`; remaining 4 bytes vary per session in a way that resists all tested timestamp-encoding approaches. Likely involves server-side state from the Hello Heart/Transtek cloud backend. A two-dongle BLE capture with better channel coverage would be required to collect enough confirmed (payload, real-time) pairs for further analysis.
+4. ~~The `0x20` write payload~~ — **solved**: password XOR challenge (Section 5).
 5. **The `0x21` write** — only appears in some app sessions, before the `0x20` write. Purpose undetermined; may be related to user account state or session initialization.
 6. **Why `0x22` does not disconnect the device in the app's full write sequence** — when a minimal client sends it, the device disconnects immediately. In the full app sequence (after `0x20`/`0x21`/unlock/`0x51`), it does not. The preceding writes appear to change the device's mode, but the specific mechanism is not understood.
-7. **Bytes 5–6 (inferred MAP)** and **bytes 9–10** of the reading payload (Section 6) — not fully decoded, though they don't block correct decoding of the fields that matter.
-8. **The `a1 1e f9 / a1 1e fd / a1 0d 2b` challenge marker prefix** (Section 4, `00008a82`) — these appear to track device internal state (post-reset vs prior valid session), but the exact state machine is not mapped.
+7. **Bytes 5–6 (inferred MAP)** — not independently verified.
+8. ~~The challenge prefix~~ — **solved**: it is just the high bytes of the cuff clock.
+9. **Status bit 0** (movement): reproduce a "shocking reminder" reading to confirm. Bit 2 is confirmed.
+10. **Whether any BLE command returns the cuff's stored history** (about 60 readings with internal timestamps), as opposed to only undelivered readings.
+11. **Whether the phone app can be fed readings from an emulated cuff** (see `ROADMAP.md`).
 
 ---
 
