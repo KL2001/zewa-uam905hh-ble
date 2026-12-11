@@ -486,9 +486,25 @@ class CuffCoordinator(ActiveBluetoothDataUpdateCoordinator[CuffData]):
                 return self.data
 
             if p.char_write:
-                for payload in self._session_writes(p, challenge, cuff_clock):
-                    self.logger.debug("writing %s", payload.hex())
-                    await client.write_gatt_char(p.char_write, payload, response=True)
+                writes = self._session_writes(p, challenge, cuff_clock)
+                for n, payload in enumerate(writes):
+                    if n:
+                        # The vendor app pauses between the response and the
+                        # time command (it reads Device Information between).
+                        await asyncio.sleep(0.3)
+                    self.logger.info("Cuff: writing %s", payload.hex())
+                    try:
+                        # A write the cuff never acknowledges must not hang the
+                        # session: a stuck download blocks every later advert.
+                        async with asyncio.timeout(8):
+                            await client.write_gatt_char(
+                                p.char_write, payload, response=True
+                            )
+                    except TimeoutError:
+                        self.logger.warning(
+                            "Cuff: write %s timed out; ending session", payload.hex()
+                        )
+                        break
 
             # Device disconnects when done; allow time for the dump.
             for _ in range(p.session_timeout):
